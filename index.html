@@ -5209,6 +5209,7 @@ if (typeof module !== 'undefined') module.exports = HMRun;
     }
     busy(null);
     detectStudy();
+    if (added && type === 'edc' && S.resumeRun) { S.resumeRun = false; markStale(); renderInputs(); setTimeout(run, 60); return; }
     if (added) { markStale(); toast(`${plural(added, 'file')} added to ${INPUTS.find(i => i.type === type).title}.`, 'ok'); }
     renderInputs();
   }
@@ -5438,15 +5439,16 @@ if (typeof module !== 'undefined') module.exports = HMRun;
     struckMode: q => ({ title: 'Leave out struck-out rows?', text: `${plural(q.count, 'row is', 'rows are')} struck through in the inputs (${q.where.join('; ')}). Struck-out rows are usually withdrawn instructions.`, yes: ['skip', 'Leave them out'], no: ['keep', 'Use them anyway'] }),
     fillMode: q => ({ title: 'Fill in missing Data Type, Length and Transpose?', text: `${plural(q.count, 'reference CDMS row has', 'reference CDMS rows have')} a missing or vague value (blank, TBD, ?, 0). AUTOMAP can predict them from the reference's own conventions, naming rules and the EDC data format, and mark each one.`, yes: ['fill', 'Predict and fill them'], no: ['keep', 'Copy the reference as it is'] }),
     formdefMode: q => ({ title: 'Add the CDHOPS_FORMDEF file from PDL?', text: `${plural(q.count, 'form needs its', 'forms need their')} page name (DATAPAGENAME), for example ${q.example.join(', ')}. CDHOPS_FORMDEF lists the page name of every form, including older names from earlier CRF versions. Forms it does not have are asked next.`, yes: ['add', 'Add the CDHOPS_FORMDEF file now'], no: ['manual', 'Enter the page names myself'] }),
-    labelEdcMode: q => ({ title: 'Add the EDC file for field labels?', text: `${plural(q.count, 'CDMS row assigns', 'CDMS rows assign')} a source variable's label (for example "Assign Source Variable Labels as PRTRTs"). The labels are in the EDC file's Fields sheet (PreText or SASLabel).`, yes: ['add', 'Add the EDC file now'], no: ['skip', 'Continue without labels'] }),
+    labelEdcMode: q => ({ title: 'Add the EDC file?', text: `${plural(q.count, 'CDMS row assigns', 'CDMS rows assign')} a source variable's label (for example "Assign Source Variable Labels as PRTRTs"). The labels are in the EDC file's Fields sheet (PreText or SASLabel).`, yes: ['add', 'Add the EDC file now'], no: ['skip', 'Continue without labels'] }),
     predictMode: q => ({ title: 'Predict CDMS rows for EDC fields with no reference?', text: `Up to ${plural(q.count, 'EDC field has', 'EDC fields have')} no matching source column in the reference CDMS. AUTOMAP can predict their rows from field names, control types and labels, for example a transpose group with --TEST and --TESTCD for each --ORRES_<test> field.`, yes: ['predict', 'Predict rows'], no: ['list', 'Only list them'] })
   };
-  function askDecisions(qs) {
+  function askDecisions(qs, opts) {
+    opts = opts || {};
     return new Promise(resolve => {
       const m = $('#modal');
       m.className = 'modal narrow'; m.setAttribute('aria-labelledby', 'modalTitle'); m.innerHTML = '';
       const answers = {};
-      const body = h('div', { class: 'modal-body' }, h('p', { class: 'guide-p' }, 'AUTOMAP needs your decision before it runs. Your answers are remembered for this session and can be changed in Settings.'));
+      const body = h('div', { class: 'modal-body' }, h('p', { class: 'guide-p' }, opts.single ? 'AUTOMAP needs a file before it runs. Once it is read, AUTOMAP carries on by itself.' : 'AUTOMAP needs your decision before it runs. Your answers are remembered for this session and can be changed in Settings.'));
       qs.forEach(q => {
         const d = DECISIONS[q.key](q);
         if (d.render) { body.append(h('div', { class: 'decide' }, h('b', null, d.title), h('p', null, d.text), d.render(answers))); return; }
@@ -5457,9 +5459,9 @@ if (typeof module !== 'undefined') module.exports = HMRun;
       let done = false;
       const finish = v => { if (done) return; done = true; resolve(v); closeLayer(); };
       m.append(
-        h('div', { class: 'modal-head' }, h('h2', { id: 'modalTitle' }, 'Before AUTOMAP runs'), h('button', { class: 'icon-btn', 'aria-label': 'Cancel', onclick: () => finish(null), html: I.x })),
+        h('div', { class: 'modal-head' }, h('h2', { id: 'modalTitle' }, opts.single ? 'A file for this run' : 'Before AUTOMAP runs'), h('button', { class: 'icon-btn', 'aria-label': 'Cancel', onclick: () => finish(null), html: I.x })),
         body,
-        h('div', { class: 'modal-foot' }, h('button', { class: 'btn ghost left', onclick: () => finish(null) }, 'Cancel'), h('button', { class: 'btn primary', onclick: () => finish(answers) }, 'Continue')));
+        h('div', { class: 'modal-foot' }, opts.next ? h('span', { class: 'edit-hint left' }, opts.next) : h('button', { class: 'btn ghost left', onclick: () => finish(null) }, 'Cancel'), h('button', { class: 'btn primary', onclick: () => finish(answers) }, 'Continue')));
       showLayer(m, () => finish(null));
     });
   }
@@ -5515,28 +5517,36 @@ if (typeof module !== 'undefined') module.exports = HMRun;
     const p = currentProcess();
     if (!p) return;
     if (Run.library && !Run.library.loaded) { busy('Loading the built-in library'); await nextFrame(); try { await Run.library.ready; } catch (e) { console.error(e); toast('The built-in library could not be loaded; AUTOMAP will run without it.', 'review', 7000); } busy(null); }
-    // ask in rounds: the dataset choice decides which forms need page names
-    for (let round = 0; round < 3; round++) {
-    const qs = Run.pendingDecisions(p, collectInputs(), S.cfg);
-    if (!qs.length) break;
-    if (qs.length) {
-      const ans = await askDecisions(qs); if (!ans) return;
-      if (ans.formdefMode === 'add') {
-        delete ans.formdefMode; Object.assign(S.cfg, ans); S.procManual = p;
-        S.resumeRun = true;
-        $('#formdefInput').click();
-        toast('Choose the CDHOPS_FORMDEF file (CSV or Excel). AUTOMAP continues once it is read.', 'info', 7000);
-        return;
-      }
-      if (ans.labelEdcMode === 'add') {
-        // the EDC is being added for its labels, so keep building mappings rather than switching to process 4
-        delete ans.labelEdcMode; Object.assign(S.cfg, ans); S.procManual = p;
-        const inp = document.querySelector('li[data-type="edc"] input[type=file]'); if (inp) inp.click();
-        toast('Add the EDC file (for example the Rave ALS .xls), then select Run AUTOMAP again.', 'info', 8000);
-        return;
+    S.resumeRun = false;
+    // Questions come in rounds: first those that need no file (such as which datasets), then each request for
+    // a file on its own (CDHOPS_FORMDEF, then the EDC file), then page names for any form the files did not cover.
+    // After a requested file is read, the run carries on by itself and the next request is asked.
+    const FILE_Q = ['formdefMode', 'labelEdcMode'], LATE_Q = ['pageNamesMode'];
+    const FILE_NAME = { formdefMode: 'the CDHOPS_FORMDEF file', labelEdcMode: 'the EDC file' };
+    for (let round = 0; round < 8; round++) {
+      const all = Run.pendingDecisions(p, collectInputs(), S.cfg);
+      if (!all.length) break;
+      const files = all.filter(q => FILE_Q.includes(q.key));
+      const early = all.filter(q => !FILE_Q.includes(q.key) && !LATE_Q.includes(q.key));
+      const late = all.filter(q => LATE_Q.includes(q.key));
+      const batch = files.length ? (early.length ? early : [files[0]]) : early.concat(late);
+      const fileQ = batch.length === 1 && FILE_Q.includes(batch[0].key) ? batch[0] : null;
+      const next = fileQ && files[1] ? `After this, AUTOMAP asks for ${FILE_NAME[files[1].key]}.` : '';
+      const ans = await askDecisions(batch, { next, single: !!fileQ }); if (!ans) return;
+      if (fileQ) {
+        // a request for a file is an action, not a setting to remember
+        const v = ans[fileQ.key]; delete ans[fileQ.key]; Object.assign(S.cfg, ans);
+        if (v === 'add') {
+          S.procManual = p; S.resumeRun = true;
+          if (fileQ.key === 'formdefMode') $('#formdefInput').click();
+          else { const inp = document.querySelector('li[data-type="edc"] input[type=file]'); if (inp) inp.click(); }
+          toast(`Choose ${FILE_NAME[fileQ.key]}. AUTOMAP continues once it is read${files[1] ? ' and then asks for ' + FILE_NAME[files[1].key] : ''}.`, 'info', 8000);
+          return;
+        }
+        S.cfg[fileQ.key] = fileQ.key === 'formdefMode' ? 'manual' : 'skip';
+        continue;
       }
       Object.assign(S.cfg, ans);
-    }
     }
     busy(`Running process ${p}`);
     await nextFrame();
