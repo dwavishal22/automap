@@ -1368,7 +1368,8 @@ const HMCore = (() => {
     edc: [
       { key: 'formOID', label: 'FormOID', syn: ['form oid', '=form', 'source table', 'form id', 'form code', 'form name'] },
       { key: 'fieldOID', label: 'FieldOID', syn: ['field oid', '=field', 'source column', 'field id', 'item oid', 'field name', 'variable oid', '=variable', '=item'] },
-      { key: 'controlType', label: 'ControlType', syn: ['control type', '=type', 'field type', 'input type', '=control', 'data type'] }
+      { key: 'controlType', label: 'ControlType', syn: ['control type', '=type', 'field type', 'input type', '=control', 'data type'] },
+      { key: 'variableOID', label: 'VariableOID', syn: ['variable oid', 'variableoid', '=variable'] }
     ],
     map: [
       { key: 'sourceTable', label: 'Source Dataset', syn: ['source dataset', 'source table', 'source form', 'src dataset', 'src table', 'source object', 'form oid', '=form', 'source view', '=source'] },
@@ -1538,7 +1539,8 @@ const HMCore = (() => {
       extras.forEach(x => { const val = clean(row[x.i]); if (val) extra[x.k] = val; });
       // keep raw multi-line text in technical logic (clean() normalised newlines only)
       if (roleSet === 'map' || roleSet === 'rowmap') { const c = roles.techLogic; if (c >= 0) v.techLogic = String(row[c] ?? '').replace(/\r\n?/g, '\n').trim(); }
-      recs.push({ v, extra, loc: { file: fileName, sheet: sh.name, row: r + 1 }, kind: roleSet, struck: !!(sh.aoa.struck && sh.aoa.struck.has(r)) });
+      const noVariable = roleSet === 'edc' && sh.roles.variableOID >= 0 && !clean(v.variableOID);
+      recs.push({ v, extra, loc: { file: fileName, sheet: sh.name, row: r + 1 }, kind: roleSet, struck: !!(sh.aoa.struck && sh.aoa.struck.has(r)), noVariable });
     }
     return recs;
   }
@@ -1606,7 +1608,7 @@ const HMCore = (() => {
     const tables = new Map(), byCol = new Map(), byTgt = new Map(), byTgtCol = new Map();
     const pseudo = pseudoTables(refRecs, cfg);
     const allSet = new Set((cfg.allTargetNames || ['ALL']).map(K).filter(Boolean));
-    const allRows = [];
+    const allRows = [], allDiffer = [];
     refRecs.forEach((r, i) => {
       r.i = i;
       const t = K(r.v.sourceTable), c = K(r.v.sourceColumn), tt = K(r.v.targetTable), tc = K(r.v.targetColumn);
@@ -1795,6 +1797,21 @@ const HMCore = (() => {
     const domainOf = t => { const k = K(t).replace(/^SUPP/, ''); const m = k.match(/^([A-Z]{2})/); return m ? m[1] : k; };
     const sourceSystem = (() => { const m = new Map(); refRecs.forEach(r => { if (r.v.source) m.set(r.v.source, (m.get(r.v.source) || 0) + 1); }); return best(m) || ''; })();
     const predicted = [];
+    // the references' way of writing --TESTCD and --TEST rows, if they have one (INPUT=QSORRES_X; OUTPUT=QSTESTCD)
+    const IO_RX = /INPUT\s*=\s*(['"]?)([A-Za-z0-9_]+)\1\s*;(\s*)OUTPUT\s*=\s*([A-Za-z0-9_\-]+)/i;
+    // chosen per target domain (QS rows may be written differently from FA rows), else across all rows
+    const testStyleOf = (() => {
+      const tests = refRecs.filter(r => /(TESTCD|TEST)$/.test(K(r.v.targetColumn)) && clean(r.v.logic));
+      const count = rows => { const styles = new Map(); let io = 0; rows.forEach(r => { const m = clean(r.v.logic).match(IO_RX); if (!m) return; io++; const key = m[1] + '|' + m[3]; styles.set(key, (styles.get(key) || 0) + 1); }); return { styles, io, n: rows.length }; };
+      const pick = c => { if (!c.n || c.io / c.n < 0.5) return null; const [q, sp] = [...c.styles].sort((a, b) => b[1] - a[1])[0][0].split('|'); return { make: (field, out) => `INPUT=${q}${field}${q};${sp}OUTPUT=${out}`, share: c.io / c.n, n: c.io }; };
+      const overall = pick(count(tests));
+      const byTarget = new Map();
+      return target => {
+        const k = K(target);
+        if (!byTarget.has(k)) { const own = tests.filter(r => K(r.v.targetTable) === k); byTarget.set(k, own.length ? pick(count(own)) : overall); }
+        return byTarget.get(k);
+      };
+    })();
     const usedGroups = new Set(refRecs.map(r => K(r.v.transpose)).filter(Boolean));
     const nextFree = dp => { let n = 0; usedGroups.forEach(x => { const m = x.match(/^([A-Z]+)(\d+)$/); if (m && m[1] === dp) n = Math.max(n, +m[2]); }); let id; do { id = dp + (++n); } while (usedGroups.has(id)); usedGroups.add(id); return id; };
     const formTestGroup = new Map();
@@ -1883,7 +1900,7 @@ const HMCore = (() => {
           const row = { v, extra: {}, meta: { type: 'PREDICTED', score: 0, ref: null, refTable: '', refColumn: '', refTargetTable: '', refLoc: '', controlType: u ? u.controlType : '', note: 'Predicted from the EDC: ' + note, subs: [], fieldOrder: u ? u.order : 1e6, refIdx: 1e9, edcLoc: u ? locStr(u.loc) : '', filled: ['Data Type', 'Length'], fillHow: at.how } };
           const C = combo(F, target); C.rows.push(row); C.targets.add(K(tc));
           predicted.push(row);
-          if (u) u.outcome = `Predicted: ${target}.${tc}`;
+          if (u && !u.outcome) u.outcome = `Predicted: ${target}.${tc}`;
         };
         const tests = new Map(), others = [];
         list.forEach(u => {
@@ -1901,8 +1918,15 @@ const HMCore = (() => {
           const has = q => items.some(x => x.q === q) || inGroup(dp + (q === 'CTEST' ? 'TEST' : q));
           const res = items.find(x => x.q === 'ORRES') || items[0];
           items.forEach(({ u, q }) => add(u, dp + (q === 'CTEST' ? 'TEST' : q), 'Direct Move', g, `${u.field} is the ${q} of test ${test}, on its own transpose group ${g}`));
-          if (!has('TESTCD')) add(null, dp + 'TESTCD', `'${test.slice(0, 8)}'`, g, `test code ${test} from the field name`);
-          if (!has('TEST') && !has('CTEST')) add(null, dp + 'TEST', `'${(labelOf(res.u) || test).replace(/'/g, '').slice(0, 40)}'`, g, 'test name from the EDC field label');
+          const testStyle = testStyleOf(target);
+          if (testStyle) {
+            const how = `written the way the references write --TESTCD and --TEST for ${target}`;
+            if (!has('TESTCD')) add(res.u, dp + 'TESTCD', testStyle.make(res.u.field, dp + 'TESTCD'), g, `test code of ${res.u.field}, ${how}`);
+            if (!has('TEST') && !has('CTEST')) add(res.u, dp + 'TEST', testStyle.make(res.u.field, dp + 'TEST'), g, `test name of ${res.u.field}, ${how}`);
+          } else {
+            if (!has('TESTCD')) add(null, dp + 'TESTCD', `'${test.slice(0, 8)}'`, g, `test code ${test} from the field name`);
+            if (!has('TEST') && !has('CTEST')) add(null, dp + 'TEST', `'${(labelOf(res.u) || test).replace(/'/g, '').slice(0, 40)}'`, g, 'test name from the EDC field label');
+          }
         });
         others.forEach(({ u, kind }) => {
           const k = K(u.field), ct = K(u.controlType), fmt = clean(fmtOf(u));
@@ -1971,7 +1995,15 @@ const HMCore = (() => {
     }
 
     if (allRows.length && cfg.carryDerived !== false && [...combos.values()].some(C => C.dKey)) {
+      const seenAll = new Map();
       allRows.forEach(R => {
+        const tc = K(R.v.targetColumn);
+        if (tc && seenAll.has(tc)) {
+          const first = seenAll.get(tc);
+          if (clean(first.v.logic).replace(/\s+/g, ' ') !== clean(R.v.logic).replace(/\s+/g, ' ')) allDiffer.push({ tc: R.v.targetColumn, kept: first, other: R });
+          return;
+        }
+        seenAll.set(tc, R);
         const C = combo(pseudoForm(R.v.sourceTable || 'ALL'), R.v.targetTable);
         C.rows.push(mkRow(R, C.F, null, 'DERIVED_TARGET', { note: 'Applies to every target table (Target Table = ALL)' }));
       });
@@ -2045,6 +2077,16 @@ const HMCore = (() => {
         ordered.push(...rows);
       });
     });
+    // INPUT=X;OUTPUT=Y reads the row's own field: a reference that named another field was a copy-paste slip
+    const inputFixed = [];
+    ordered.forEach(r => {
+      const sc = clean(r.v.sourceColumn), m = clean(r.v.logic).match(IO_RX);
+      if (!sc || !m || K(m[2]) === K(sc)) return;
+      const before = r.v.logic;
+      r.v.logic = r.v.logic.replace(IO_RX, (all, q, f, sp, out) => `INPUT=${q}${sc}${q};${sp}OUTPUT=${out}`);
+      r.meta.note = [r.meta.note, `INPUT changed from ${m[2]} to ${sc}, the row's own Source Column`].filter(Boolean).join('. ');
+      inputFixed.push({ r, from: m[2], to: sc, before });
+    });
     const filled = [];
     if (cfg.fill) ordered.forEach(r => {
       if (r.meta.type === 'PREDICTED') return;
@@ -2061,7 +2103,7 @@ const HMCore = (() => {
       if (f.length) { r.meta.filled = f.map(x => x.field); filled.push({ r, f }); }
     });
     formStats.forEach(s => { s.targets = [...s.targets]; });
-    return { rows: ordered, unref, dupes, excluded, forms: realForms, combos: [...combos.values()], tables, mandStats, formStats, pseudo, predicted, filled, allRows };
+    return { rows: ordered, unref, dupes, excluded, forms: realForms, combos: [...combos.values()], tables, mandStats, formStats, pseudo, predicted, filled, allRows, allDiffer, inputFixed };
   }
 
   function cdmsFromInput(recs) {
@@ -4317,6 +4359,8 @@ const HMRun = (() => {
         decided.struck.push({ t, r }); return false;
       });
     });
+    decided.noVariable = E.recs.filter(e => e.noVariable);
+    E.recs = E.recs.filter(e => !e.noVariable);
     if (cfg.formSuffixMode === 'add' && uses.includes('edc')) {
       const sfx = clean(cfg.formSuffix || '_BIOSTAT');
       const done = new Set();
@@ -4455,6 +4499,10 @@ const HMRun = (() => {
       A.sections.push(table('filled', 'Data Type, Length and Transpose filled in', 'The reference left these missing or vague (blank, TBD, ?, 0). AUTOMAP filled them from the reference\'s own conventions for the same target column, then from naming rules and the EDC data format.',
         ['Source table', 'Source column', 'Target table', 'Target column', 'Filled', 'Before', 'After', 'Based on'],
         gen.filled.flatMap(x => x.f.map(f => [x.r.v.sourceTable, x.r.v.sourceColumn, x.r.v.targetTable, x.r.v.targetColumn, f.field, f.before || '(blank)', f.after, x.r.meta.fillHow || ''])), gen.filled.length ? 'info' : 'ok'));
+      if (gen.inputFixed.length) A.sections.push(table('inputFixed', 'INPUT corrected to the row\'s Source Column', 'With INPUT=…;OUTPUT=… the row reads its own field. These rows came from a reference row that named a different field, usually a copy-paste slip in that reference.',
+        ['Source table', 'Source column', 'Target column', 'Reference had', 'Logic now', 'Transpose'], gen.inputFixed.map(x => [x.r.v.sourceTable, x.r.v.sourceColumn, x.r.v.targetColumn, x.from, x.r.v.logic, x.r.v.transpose]), 'review'));
+      if (gen.allDiffer.length) A.sections.push(table('allDiffer', 'Target Table ALL rows that differ between references', 'Each column with Target Table ALL is carried once, from the first reference CDMS. The other references wrote it differently:',
+        ['Target column', 'Logic used', 'Used from', 'Other logic', 'From'], gen.allDiffer.map(x => [x.tc, x.kept.v.logic, x.kept.loc ? x.kept.loc.file : '', x.other.v.logic, x.other.loc ? x.other.loc.file : '']), 'info'));
       A.sections.push(table('review', 'CDMS rows to review', 'Rows built from a fuzzy name match, a reference table other than the form\'s analog, or another target table.', ['Source table', 'Source column', 'Target table', 'Target column', 'Match type', 'Confidence', 'Reference used', 'Note'], review));
 
       const prof = [];
@@ -4530,6 +4578,11 @@ const HMRun = (() => {
         list.map(([x, h, c]) => [INPUT_NAMES[x.t], x.r.loc.file, x.r.loc.sheet, x.r.loc.row, x.r.v.sourceColumn || x.r.v.fieldOID || '', x.r.v.targetTable || x.r.v.formOID || '', x.r.v.targetColumn || '', { v: h, cat: c }]), decided.struckKept.length ? 'review' : 'info'));
       A.findings.push({ cat: decided.struckKept.length ? 'review' : 'info', text: decided.struck.length ? `${plural(decided.struck.length, 'struck-out row was', 'struck-out rows were')} left out.` : `${plural(decided.struckKept.length, 'struck-out row was', 'struck-out rows were')} kept and used.`, section: 'struck' });
     }
+    if (decided && decided.noVariable && decided.noVariable.length) {
+      A.sections.push(table('noVariable', 'EDC fields with no VariableOID', 'These fields only display text on the form, such as labels and instructions, and store no data, so they need no CDMS row.',
+        ['Form', 'Field', 'ControlType', 'Text on the form'], decided.noVariable.map(e => [e.v.formOID, e.v.fieldOID, e.v.controlType, clean(String((e.extra || {}).pretext || '')).slice(0, 120)]), 'info'));
+      A.findings.push({ cat: 'info', text: `${plural(decided.noVariable.length, 'EDC field has', 'EDC fields have')} no VariableOID and ${decided.noVariable.length === 1 ? 'was' : 'were'} left out: ${decided.noVariable.slice(0, 4).map(e => e.v.fieldOID).join(', ')}.`, section: 'noVariable' });
+    }
     if (decided && decided.suffixAdded) A.findings.push({ cat: 'info', text: `${clean(cfg.formSuffix || '_BIOSTAT')} was added to ${plural(decided.suffixAdded, 'EDC form name')} so source tables match the names used in CDMS and mappings.`, section: 'inputs' });
 
     // CDMS quality checks
@@ -4541,6 +4594,8 @@ const HMRun = (() => {
       if (t === 'UNREFERENCED') return;
       const where = `${r.v.sourceTable || '(blank)'} → ${r.v.targetTable || '(blank)'}`;
       if (!clean(r.v.logic) && !clean(r.v.sourceColumn) && t !== 'MANDATORY_NOREF') q.push([{ v: 'Issue', cat: 'bad' }, 'No source column and no logic', where, r.v.targetColumn, 'The row cannot be implemented as written']);
+      const io = clean(r.v.logic).match(/INPUT\s*=\s*(['"]?)([A-Za-z0-9_]+)\1\s*;\s*OUTPUT\s*=/i);
+      if (io && clean(r.v.sourceColumn) && K(io[2]) !== K(r.v.sourceColumn) && t !== 'MANDATORY_NOREF') q.push([{ v: 'Review', cat: 'review' }, 'INPUT names a different field than Source Column', where, r.v.targetColumn, `Source Column ${r.v.sourceColumn}, INPUT=${io[2]}`]);
       // the logic reads a field other than the row's Source Column (often a copy-paste slip in the CDMS)
       const lg = clean(r.v.logic), sc = K(r.v.sourceColumn);
       const read = (lg.match(/^\s*(?:upper|lower|upcase|decode|trim|strip|substr|propcase)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,)]/i) || [])[1];
@@ -4661,6 +4716,8 @@ const HMRun = (() => {
     const F = A.findings;
     if (gen) {
       const left = gen.unref.filter(u => !u.outcome).length;
+      if (gen.inputFixed.length) F.push({ cat: 'review', text: `INPUT was corrected to the row's own Source Column on ${plural(gen.inputFixed.length, 'row')} copied from a reference that named another field.`, section: 'inputFixed' });
+      if (gen.allRows && gen.allRows.length && gen.allDiffer.length) F.push({ cat: 'info', text: `Target Table ALL rows were carried once each; ${plural(gen.allDiffer.length, 'column is', 'columns are')} written differently in the other reference.`, section: 'allDiffer' });
       if (gen.predicted.length) F.push({ cat: 'review', text: `${plural(gen.predicted.length, 'CDMS row was', 'CDMS rows were')} predicted from the EDC for fields with no reference. Review them.`, section: 'predicted' });
       if (gen.filled.length) F.push({ cat: 'info', text: `Data Type, Length or Transpose was filled in on ${plural(gen.filled.length, 'row')} where the reference left it missing or vague.`, section: 'filled' });
       if (left) F.push({ cat: 'bad', text: `${plural(left, 'EDC field has', 'EDC fields have')} no reference in the reference CDMS and ${left === 1 ? 'is' : 'are'} listed separately.`, section: 'unref' });
@@ -4824,7 +4881,7 @@ const HMRun = (() => {
   const SHEET_NAMES = {
     inputs: 'Input inventory', forms: 'Field coverage', unref: 'Unreferenced columns', mandatory: 'Mandatory coverage',
     mandMissing: 'Mandatory no reference', review: 'CDMS rows to review', refProfile: 'Reference CDMS profile', quality: 'CDMS quality checks',
-    selection: 'Datasets', pages: 'Page names', pageSources: 'Page name sources', spid: 'SPID suffixes', labels: 'Labels needed', refFile: 'REFERENCE_FILE_DSSTDTC', predicted: 'Predicted rows', filled: 'Attributes filled', struck: 'Struck-out rows', hazards: 'Overwrite fixes', dupLines: 'Duplicate lines removed',
+    noVariable: 'No VariableOID', inputFixed: 'INPUT corrected', allDiffer: 'ALL rows differ', selection: 'Datasets', pages: 'Page names', pageSources: 'Page name sources', spid: 'SPID suffixes', labels: 'Labels needed', refFile: 'REFERENCE_FILE_DSSTDTC', predicted: 'Predicted rows', filled: 'Attributes filled', struck: 'Struck-out rows', hazards: 'Overwrite fixes', dupLines: 'Duplicate lines removed',
     fixSummary: 'Corrections by type', formMatch: 'Form matching', notInEdc: 'Not in EDC', corrections: 'Corrections applied',
     edcMissing: 'EDC fields not in CDMS', edcForms: 'EDC forms not in CDMS', addedRows: 'Rows added',
     mapSummary: 'Mapping files', notImpl: 'Logic not implemented', generated: 'Generated by AUTOMAP', support: 'Support lines',
